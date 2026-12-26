@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Signing in</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 32px 20px; background: #111; color: #ddd; }
+  a { color: #9d9; }
+</style>
+</head>
+<body>
+<p id="msg">Signing in...</p>
+<script>
+// The fixed web address Microsoft sends you back to after sign-in.
+//
+// The glasses app runs on the phone at a local address whose port keeps
+// changing, and Microsoft needs one address that never changes. This page is
+// that address. It is a plain file: no server code, no secret, nothing stored
+// after you leave it. It does two things:
+//
+//   1. Start:  the app sends you here with  #start=...  ; this page sends you
+//              on to Microsoft's sign-in page.
+//   2. Finish: Microsoft sends you back here with  ?code=...  ; this page
+//              trades the code for your sign-in directly with Microsoft, then
+//              returns you to the app on the phone with it.
+//
+// It only ever returns to an address on the phone itself (localhost).
+(async () => {
+  const msg = (t) => { document.getElementById('msg').textContent = t }
+  const KEY = 'g2-signin'
+  const b64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  const random = (n) => b64url(crypto.getRandomValues(new Uint8Array(n)))
+  const here = location.origin + location.pathname
+
+  function onThisDevice(url) {
+    try {
+      const u = new URL(url)
+      return (u.protocol === 'http:' || u.protocol === 'https:') && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)
+    } catch { return false }
+  }
+
+  try {
+    const q = new URLSearchParams(location.search)
+
+    // ---- 1. Start
+    if (location.hash.startsWith('#start=')) {
+      const p = JSON.parse(decodeURIComponent(location.hash.slice(7)))
+      if (!onThisDevice(p.back)) throw new Error('This page only returns to an app on this device.')
+      if (!/^[0-9a-f-]{36}$/i.test(p.client) || !/^[\w.-]+$/.test(p.tenant)) throw new Error('Bad app settings.')
+      const verifier = random(48), state = random(16)
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))
+      sessionStorage.setItem(KEY, JSON.stringify({ ...p, verifier, state }))
+      history.replaceState(null, '', here)
+      location.replace(`https://login.microsoftonline.com/${p.tenant}/oauth2/v2.0/authorize?` + new URLSearchParams({
+        client_id: p.client, response_type: 'code', redirect_uri: here, response_mode: 'query',
+        scope: p.scope, state, code_challenge: b64url(new Uint8Array(digest)), code_challenge_method: 'S256',
+        ...(p.hint ? { login_hint: p.hint } : {}),
+      }))
+      return
+    }
+
+    // ---- 2. Finish
+    const saved = JSON.parse(sessionStorage.getItem(KEY) || 'null')
+    sessionStorage.removeItem(KEY)
+    history.replaceState(null, '', here)                 // take the code out of the address bar
+    if (!saved) { msg('Nothing to do here. Start sign-in from the app.'); return }
+    const back = (result) => location.replace(saved.back + '#g2auth=' + encodeURIComponent(JSON.stringify({ nonce: saved.nonce, ...result })))
+
+    if (q.get('error')) return back({ error: q.get('error_description') || q.get('error') })
+    if (!q.get('code') || q.get('state') !== saved.state) throw new Error('Sign-in did not come back as expected. Start again from the app.')
+
+    const r = await fetch(`https://login.microsoftonline.com/${saved.tenant}/oauth2/v2.0/token`, {
+      method: 'POST',
+      body: new URLSearchParams({
+        client_id: saved.client, grant_type: 'authorization_code', code: q.get('code'),
+        redirect_uri: here, code_verifier: saved.verifier, scope: saved.scope,
+      }),
+    })
+    const j = await r.json()
+    if (!j.access_token) return back({ error: j.error_description || j.error || 'Sign-in failed.' })
+    back({ access: j.access_token, refresh: j.refresh_token || '', expires: Date.now() + (j.expires_in || 3600) * 1000 })
+  } catch (e) {
+    msg(e.message || 'Sign-in failed.')
+  }
+})()
+</script>
+</body>
+</html>
